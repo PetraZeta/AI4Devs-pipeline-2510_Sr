@@ -1,0 +1,43 @@
+# CI: validación (tests + build) antes de desplegar
+# El despliegue solo debe ejecutarse si este workflow termina en éxito
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend-test-and-build:
+    name: Backend - Tests y build
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: backend
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Instalar dependencias
+        run: npm ci
+
+      - name: Generar cliente Prisma
+        run: npx prisma generate
+        # Los tests unitarios usan mocks; no se requiere BD real
+
+      - name: Ejecutar tests
+        run: npm test
+
+      - name: Build
+        run: npm run build
