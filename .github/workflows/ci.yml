@@ -1,13 +1,18 @@
-# CI: validación (tests + build) antes de desplegar
-# El despliegue solo debe ejecutarse si este workflow termina en éxito
+# CI + Deploy: tests, build y despliegue a AWS EC2
+# Trigger: push a una rama que tenga un Pull Request abierto
+#
+# Secrets requeridos en GitHub:
+#   AWS_ACCESS_ID       - (opcional para este deploy; se usa AWS CLI si se necesita)
+#   AWS_ACCESS_KEY      - (opcional para este deploy)
+#   EC2_INSTANCE        - IP pública o hostname del EC2 (ej: ec2-xx-xx-xx-xx.compute.amazonaws.com)
+#   EC2_SSH_PRIVATE_KEY - Contenido del archivo .pem de la clave del EC2 (necesario para SSH)
+#   EC2_SSH_USER       - (opcional) Usuario SSH; por defecto 'ubuntu'. Usar 'ec2-user' en Amazon Linux.
 
-name: CI
+name: CI and Deploy to EC2
 
 on:
-  push:
-    branches: [main]
   pull_request:
-    branches: [main]
+    types: [opened, synchronize]
 
 jobs:
   backend-test-and-build:
@@ -34,10 +39,64 @@ jobs:
 
       - name: Generar cliente Prisma
         run: npx prisma generate
-        # Los tests unitarios usan mocks; no se requiere BD real
 
       - name: Ejecutar tests
         run: npm test
 
       - name: Build
         run: npm run build
+
+      - name: Subir artefacto para despliegue
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-build
+          path: |
+            backend/dist
+            backend/package.json
+            backend/package-lock.json
+            backend/prisma
+
+  deploy-to-ec2:
+    name: Desplegar backend en EC2
+    runs-on: ubuntu-latest
+    needs: backend-test-and-build
+    if: github.event_name == 'pull_request'
+
+    env:
+      EC2_HOST: ${{ secrets.EC2_INSTANCE }}
+      SSH_USER: ${{ secrets.EC2_SSH_USER || 'ubuntu' }}
+
+    steps:
+      - name: Descargar artefacto del build
+        uses: actions/download-artifact@v4
+        with:
+          name: backend-build
+          path: deploy-package
+
+      - name: Configurar SSH y desplegar en EC2
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_PRIVATE_KEY }}
+        run: |
+          set -e
+          mkdir -p ~/.ssh
+          echo "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key.pem
+          chmod 600 ~/.ssh/deploy_key.pem
+          ssh-keyscan -H "$EC2_HOST" >> ~/.ssh/known_hosts 2>/dev/null || true
+
+          # Copiar archivos al EC2 (ruta de la app en el servidor)
+          scp -i ~/.ssh/deploy_key.pem -o StrictHostKeyChecking=no -r \
+            deploy-package/* ${SSH_USER}@${EC2_HOST}:~/backend/
+
+          # En el servidor: instalar deps, generar Prisma, reiniciar app
+          ssh -i ~/.ssh/deploy_key.pem -o StrictHostKeyChecking=no ${SSH_USER}@${EC2_HOST} << 'REMOTE'
+            set -e
+            cd ~/backend
+            npm ci --omit=dev
+            npx prisma generate
+            pm2 restart backend 2>/dev/null || pm2 start dist/index.js --name backend
+            pm2 save 2>/dev/null || true
+          REMOTE
+
+      - name: Limpiar clave SSH
+        if: always()
+        run: rm -f ~/.ssh/deploy_key.pem
