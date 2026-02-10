@@ -1,0 +1,124 @@
+# Pipeline Backend: tests -> build -> deploy EC2
+# Se dispara en push a una rama con Pull Request abierto.
+
+name: Backend CI (Test, Build, Deploy to EC2)
+
+on:
+  pull_request:
+    types: [opened, synchronize]
+    paths:
+      - 'backend/**'
+      - '.github/workflows/ci.yml'
+
+env:
+  NODE_VERSION: '20'
+
+jobs:
+  test-backend:
+    name: Tests Backend
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate Prisma client
+        run: npx prisma generate
+
+      - name: Run tests
+        run: npm test
+
+  build-backend:
+    name: Build Backend
+    runs-on: ubuntu-latest
+    needs: test-backend
+    defaults:
+      run:
+        working-directory: backend
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate Prisma client
+        run: npx prisma generate
+
+      - name: Build
+        run: npm run build
+
+      - name: Prepare deploy artifact (exclude node_modules)
+        run: |
+          tar --exclude=node_modules -czf ../backend-deploy.tar.gz -C . .
+
+      - name: Upload backend artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-deploy
+          path: backend-deploy.tar.gz
+
+  deploy-backend:
+    name: Deploy Backend to EC2
+    runs-on: ubuntu-latest
+    needs: build-backend
+
+    steps:
+      - name: Download backend artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: backend-deploy
+
+      # Despliegue por SSH. No se inyectan variables de DB; el .env en EC2 se deja intacto.
+      - name: Configure SSH and deploy to EC2
+        env:
+          EC2_HOST: ${{ secrets.EC2_INSTANCE }}
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_PRIVATE_KEY }}
+        run: |
+          set -e
+          EC2_USER=ec2-user
+          DEPLOY_PATH=/home/ec2-user/backend
+          mkdir -p ~/.ssh
+          echo "$EC2_SSH_KEY" > ~/.ssh/deploy_key.pem
+          chmod 600 ~/.ssh/deploy_key.pem
+          ssh-keyscan -H "$EC2_HOST" >> ~/.ssh/known_hosts 2>/dev/null || true
+
+          scp -i ~/.ssh/deploy_key.pem -o StrictHostKeyChecking=no \
+            backend-deploy.tar.gz ${EC2_USER}@${EC2_HOST}:/tmp/
+
+          ssh -i ~/.ssh/deploy_key.pem -o StrictHostKeyChecking=no \
+            ${EC2_USER}@${EC2_HOST} \
+            "mkdir -p ${DEPLOY_PATH} && \
+             tar -xzf /tmp/backend-deploy.tar.gz -C ${DEPLOY_PATH} && \
+             rm /tmp/backend-deploy.tar.gz && \
+             cd ${DEPLOY_PATH} && \
+             npm ci --omit=dev && \
+             npx prisma generate && \
+             (pm2 restart backend || pm2 start dist/index.js --name backend) && \
+             pm2 save"
+        if: ${{ secrets.EC2_INSTANCE != '' && secrets.EC2_SSH_PRIVATE_KEY != '' }}
+
+      - name: Skip deploy (no secrets)
+        run: echo "Deploy skipped: EC2_INSTANCE or EC2_SSH_PRIVATE_KEY not set"
+        if: ${{ secrets.EC2_INSTANCE == '' || secrets.EC2_SSH_PRIVATE_KEY == '' }}
