@@ -1,0 +1,99 @@
+name: Backend CI/CD Pipeline
+
+on:
+  pull_request:
+    branches:
+      - '**'
+
+jobs:
+  lint-and-test:
+    name: Lint and Mock Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: 'backend/.nvmrc'
+          cache: 'npm'
+          cache-dependency-path: 'backend/package-lock.json'
+
+      - name: Install dependencies
+        run: |
+          cd backend
+          npm install
+
+      - name: Generate Prisma Client
+        run: |
+          cd backend
+          npx prisma generate
+
+      - name: Run Backend Tests
+        run: |
+          cd backend
+          npm test
+
+  build:
+    name: Build Backend
+    needs: lint-and-test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: 'backend/.nvmrc'
+          cache: 'npm'
+          cache-dependency-path: 'backend/package-lock.json'
+
+      - name: Install dependencies
+        run: |
+          cd backend
+          npm install
+
+      - name: Build project
+        run: |
+          cd backend
+          npm run build
+
+  deploy:
+    name: Deploy to EC2
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Execute remote SSH commands
+        uses: appleboy/ssh-action@master
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USERNAME }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          script: |
+            # Navegar al directorio del proyecto (asumiendo ~/backend o similar)
+            # Si el proyecto no existe, clonarlo (esto es un ejemplo, usualmente ya está ahí)
+            if [ ! -d "AI4Devs-pipeline-2510_Sr" ]; then
+              git clone https://github.com/${{ github.repository }}.git
+            fi
+            
+            cd AI4Devs-pipeline-2510_Sr
+            
+            # Cambiar a la rama del PR
+            git fetch origin
+            git checkout ${{ github.head_ref }}
+            git pull origin ${{ github.head_ref }}
+            
+            # Configuración de backend
+            cd backend
+            npm install
+            npx prisma generate
+            npm run build
+            
+            # Reiniciar con PM2
+            # Se asume que el proceso ya existe con el nombre 'backend-api' 
+            # o se inicia si no existe
+            pm2 restart backend-api || pm2 start dist/index.js --name backend-api
+            
+            echo "✅ Deployment successful!"
